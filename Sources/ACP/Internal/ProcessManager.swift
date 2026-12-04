@@ -14,40 +14,54 @@ import ACPModel
 actor ACPProcessManager {
     // MARK: - Properties
 
-    private var process: ACPSpawnedProcess?
-    private var processGroupId: pid_t?
-    private var stdoutPipe: Pipe?
-    private var stderrPipe: Pipe?
+    var process: ACPSpawnedProcess?
+    var processGroupId: pid_t?
+    var stdoutPipe: Pipe?
+    var stderrPipe: Pipe?
     /// The running process's stdout and stderr, read and framed on the
     /// reader's own serial queue — see `ACPOutputReader`.
-    private var reader: ACPOutputReader?
+    var reader: ACPOutputReader?
     /// A CONNECTION WITHOUT A PROCESS (`attach`): the agent's side is two
     /// file handles the caller owns, read and written exactly as a spawned
     /// agent's pipes are, its end the read end's EOF.
-    private var attached = false
+    var attached = false
 
-    private let logger: Logger
+    let logger: Logger
 
     /// The handlers cross to the reader's queue and are installed by the
     /// client at its own construction, before any launch, so they live
     /// under a lock rather than on the actor.
-    private let handlerLock = NSLock()
+    let handlerLock = NSLock()
     nonisolated(unsafe) private var onMessage: (@Sendable (Data, ACPFrameHeader) -> Void)?
     nonisolated(unsafe) private var onStdoutLine: (@Sendable (String) -> Void)?
-    nonisolated(unsafe) private var onTermination: (@Sendable (Int32) async -> Void)?
+    nonisolated(unsafe) var onTermination: (@Sendable (Int32) async -> Void)?
     /// STDOUT AS THE AGENT WROTE IT, for a client with a wire of its own
     /// (`AgentProcess`): set, every chunk goes here in order, unframed, in
     /// place of `onMessage` and `onStdoutLine`.
     nonisolated(unsafe) private var onStdoutChunk: (@Sendable (Data) -> Void)?
 
+    enum WriteShutdownState: Sendable {
+        case open
+        case closing
+        case closed
+    }
+
+    private enum WriteAdmission {
+        case submit(ACPStdinWriter)
+        case awaitShutdown
+        case closed
+    }
+
     /// What outlives the actor's own turns, read from anywhere under this
-    /// lock: the stdin writer, the newest of stderr, and the last exit.
-    private let stateLock = NSLock()
-    nonisolated(unsafe) private var stdinWriter: ACPStdinWriter?
+    /// lock: the stdin writer, pending write waiters, write shutdown state,
+    /// the newest of stderr, and the last exit.
+    nonisolated let stateLock = NSLock()
+    nonisolated(unsafe) var stdinWriter: ACPStdinWriter?
     /// Waiters leave on cancellation, their deadline, or this connection's end; frames stay queued.
-    private var pendingWrites: [ObjectIdentifier: ACPWriteWait] = [:]
+    nonisolated(unsafe) var pendingWrites: [ObjectIdentifier: ACPWriteWait] = [:]
+    nonisolated(unsafe) var writeShutdownState: WriteShutdownState = .open
     nonisolated(unsafe) private var stderrTailBytes = Data()
-    nonisolated(unsafe) private var exitRecord: AgentExit?
+    nonisolated(unsafe) var exitRecord: AgentExit?
 
     /// THE INTAKE'S QoS COMES FROM THE APP at the client's construction
     /// (2026-09-06): the library bakes no band into its queues. The stdin
@@ -76,8 +90,8 @@ actor ACPProcessManager {
     /// reads the line stream: the bytes of its newest lines, and no more.
     static let stderrTailLimit = 64 * 1024
 
-    private var stderrLineContinuation: AsyncStream<String>.Continuation?
-    private var stderrLineStream: AsyncStream<String>?
+    var stderrLineContinuation: AsyncStream<String>.Continuation?
+    var stderrLineStream: AsyncStream<String>?
 
     // MARK: - Initialization
 
@@ -109,7 +123,10 @@ actor ACPProcessManager {
             throw ClientError.invalidResponse
         }
         attached = true
-        stateLock.withLock { stdinWriter = ACPStdinWriter(stdin, qos: qos) }
+        stateLock.withLock {
+            writeShutdownState = .open
+            stdinWriter = ACPStdinWriter(stdin, qos: qos)
+        }
         // No stderr to read: a pipe whose write end is closed at once, so
         // the reader's stderr source meets EOF and cancels itself.
         let stderr = Pipe()
@@ -117,6 +134,7 @@ actor ACPProcessManager {
         let reader = makeReader(
             stdout: stdout, stderr: stderr.fileHandleForReading,
             onStdoutEnd: { [weak self] in
+                self?.beginWriteShutdownHold()
                 Task {
                     await self?.handleTermination(exitCode: 0)
                 }
@@ -278,13 +296,17 @@ actor ACPProcessManager {
         stdoutPipe = stdout
         stderrPipe = stderr
 
-        stateLock.withLock { stdinWriter = ACPStdinWriter(stdin.fileHandleForWriting, qos: qos) }
+        stateLock.withLock {
+            writeShutdownState = .open
+            stdinWriter = ACPStdinWriter(stdin.fileHandleForWriting, qos: qos)
+        }
         // The reader before the process's exit can be reported: the exit's
         // handling drains the reader first.
         let reader = makeReader(
             stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
         self.reader = reader
         process = ACPSpawnedProcess(pid: pid) { [weak self] exitCode in
+            self?.beginWriteShutdownHold()
             Task {
                 await self?.handleTermination(exitCode: exitCode)
             }
@@ -319,118 +341,49 @@ actor ACPProcessManager {
         return stderrLineStream
     }
 
-    /// THE ONE END POLICY, every agent's: stdin closed behind the writes
-    /// before it; the reader stopped, discarding what the agent was still
-    /// saying; then, past `grace` for the agent's own end at its stdin's
-    /// close — none by default — SIGTERM to its group, then SIGKILL to it
-    /// two seconds on. A LEADER THAT ENDS ON ITS OWN STILL TAKES ITS GROUP:
-    /// a program the agent started runs in the agent's group and outlives
-    /// it, so the group takes a SIGTERM even where the agent ended within
-    /// the grace. Returns once the process has exited, its exit recorded
-    /// (`lastExit`), or once the kill is sent.
-    func terminate(grace: TimeInterval = 0) async {
-        failPendingWrites(error: ClientError.processNotRunning)
-        stateLock.withLock { stdinWriter }?.close()
-        stateLock.withLock { stdinWriter = nil }
-        if attached {
-            // The attached agent's end: its stdin closed, the reader
-            // stopped without draining, nothing to signal.
-            if let reader {
-                await reader.stop()
-                self.reader = nil
-            }
-            stderrLineContinuation?.finish()
-            stderrLineContinuation = nil
-            stderrLineStream = nil
-            attached = false
-            return
-        }
-        let proc = process
-        let pgid = processGroupId
-        let pid = proc?.pid
-
-        // A terminate discards what the agent was still saying: the reader
-        // stops without draining, and its sources close the read ends on
-        // their own queue once they have cancelled — never here, since
-        // closing a descriptor a source still monitors is undefined.
-        if let reader {
-            await reader.stop()
-            self.reader = nil
-        }
-        stderrLineContinuation?.finish()
-        stderrLineContinuation = nil
-        stderrLineStream = nil
-
-        if let proc {
-            let exited = grace > 0 ? await proc.waitForExit(within: grace) : !proc.isRunning
-            Self.signal(SIGTERM, group: pgid, pid: proc.pid)
-            if !exited, !(await proc.waitForExit(within: 2.0)) {
-                Self.signal(SIGKILL, group: pgid, pid: proc.pid)
-                _ = await proc.waitForExit(within: 2.0)
-            }
-            // THE EXIT IS RECORDED BEFORE THE TERMINATE RETURNS: the reap
-            // resumes these waits first and starts the task that handles the
-            // exit after them, so that task can run after `Client.terminate`
-            // has fired the closed sink, which `lastExit` is to precede. The
-            // reader stopped above holds the tail still, and that task's own
-            // write finds the same status and the same tail.
-            if let status = proc.exitStatus {
-                let tail = stderrTail
-                stateLock.withLock {
-                    if exitRecord == nil {
-                        exitRecord = AgentExit(status: status, stderrTail: tail)
-                    }
-                }
-            }
-        }
-        await ProcessRegistry.shared.removeProcess(pid: pid, pgid: pgid)
-        process = nil
-        processGroupId = nil
-
-        stdoutPipe = nil
-        stderrPipe = nil
-    }
-
-    /// A signal to the agent's group, or to the agent alone where it leads
-    /// none.
-    private static func signal(_ signal: Int32, group: pid_t?, pid: pid_t) {
-        if let group {
-            _ = killpg(group, signal)
-        } else if pid > 0 {
-            _ = kill(pid, signal)
-        }
-    }
-
     // MARK: - I/O Operations
 
     /// Writes one encoded message as a line. The BYTES cross to this
     /// actor, encoded by the caller on its own: a generic `Encodable`
     /// value is not `Sendable`, and the client encodes once anyway.
     func writeMessage(_ data: Data, deadline: DispatchTime? = nil) async throws {
-        guard let writer = stateLock.withLock({ stdinWriter }),
-            process?.isRunning == true || attached
-        else {
+        let wait = ACPWriteWait()
+        let id = ObjectIdentifier(wait)
+        let isLive = process?.isRunning == true || attached
+        let admission: WriteAdmission = stateLock.withLock {
+            switch writeShutdownState {
+            case .open:
+                guard let writer = stdinWriter, isLive else { return .closed }
+                pendingWrites[id] = wait
+                return .submit(writer)
+            case .closing:
+                pendingWrites[id] = wait
+                return .awaitShutdown
+            case .closed:
+                return .closed
+            }
+        }
+        if case .closed = admission {
             throw ClientError.processNotRunning
         }
         let lineData = data + Data([0x0A])
-        let wait = ACPWriteWait()
-        let id = ObjectIdentifier(wait)
-        pendingWrites[id] = wait
-        defer { pendingWrites[id] = nil }
+        defer { stateLock.withLock { _ = pendingWrites.removeValue(forKey: id) } }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 wait.install(continuation, deadline: deadline)
-                writer.write(lineData) { error in wait.finish(error) }
+                if case .submit(let writer) = admission {
+                    writer.write(lineData) { [weak self] error in
+                        guard let self else {
+                            wait.finish(error)
+                            return
+                        }
+                        self.completePendingWrite(wait: wait, error: error)
+                    }
+                }
             }
         } onCancel: {
             wait.finish(CancellationError())
         }
-    }
-
-    private func failPendingWrites(error: Error) {
-        let waits = pendingWrites.values
-        pendingWrites.removeAll()
-        for wait in waits { wait.finish(error) }
     }
 
     /// The bytes as they are to stdin, after every write before them, from
@@ -482,47 +435,6 @@ actor ACPProcessManager {
     }
 
     // MARK: - Private Methods
-
-    private func handleTermination(exitCode: Int32) async {
-        let pid = process?.pid
-        let pgid = processGroupId
-        let wasAttached = attached
-        // ORDERED AFTER THE LAST MESSAGE: the reader drains both pipes to
-        // EOF on its own queue, delivering every frame still in them and
-        // the framer's remainder, before this resumes — so the termination
-        // callback below can never overtake output the agent wrote before
-        // it exited.
-        if let reader {
-            await reader.finish()
-            self.reader = nil
-        }
-        stderrLineContinuation?.finish()
-        stderrLineContinuation = nil
-        stderrLineStream = nil
-
-        failPendingWrites(error: ClientError.processFailed(exitCode))
-        stateLock.withLock { stdinWriter }?.close()
-        stateLock.withLock { stdinWriter = nil }
-        attached = false
-        stdoutPipe = nil
-        stderrPipe = nil
-        process = nil
-        processGroupId = nil
-
-        logger.info("Agent process terminated with code: \(exitCode)")
-        if !wasAttached {
-            // A LEADER THAT ENDS ON ITS OWN STILL TAKES ITS GROUP: what it
-            // started runs in its group and would outlive it.
-            if let pgid { _ = killpg(pgid, SIGTERM) }
-            let tail = stderrTail
-            stateLock.withLock { exitRecord = AgentExit(status: exitCode, stderrTail: tail) }
-            await ProcessRegistry.shared.removeProcess(pid: pid, pgid: pgid)
-        }
-        // The scoped form: a bare lock/unlock pair is not allowed across
-        // an async context, and nothing here awaits inside it.
-        let onTermination = handlerLock.withLock { self.onTermination }
-        await onTermination?(exitCode)
-    }
 
     /// THE SPAWN, `posix_spawn` with the child LEADING A PROCESS GROUP OF
     /// ITS OWN FROM ITS FIRST INSTRUCTION — `POSIX_SPAWN_SETPGROUP` with

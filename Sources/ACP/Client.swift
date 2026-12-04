@@ -31,7 +31,7 @@ public struct DebugMessage: Sendable {
 public actor Client {
     // MARK: - Properties
 
-    private let logger = Logger.forCategory("Client")
+    let logger = Logger.forCategory("Client")
 
     let processManager: ACPProcessManager
     private let requestRouter: ACPRequestRouter
@@ -53,7 +53,7 @@ public actor Client {
     var earlyResponses: [RequestId: JSONRPCResponse] = [:]
     var nextRequestId: Int = 1
 
-    private let notificationContinuation: AsyncStream<JSONRPCNotification>.Continuation
+    let notificationContinuation: AsyncStream<JSONRPCNotification>.Continuation
     private let notificationStream: AsyncStream<JSONRPCNotification>
 
     /// THE RECEIVE PATH'S STATE, touched on the process reader's queue and
@@ -71,7 +71,7 @@ public actor Client {
     /// — the only ones worth a hop onto its actor.
     private static let routedNotificationMethods: Set<String> = ["mcp/message", "elicitation/complete"]
 
-    private var debugStream: AsyncStream<DebugMessage>?
+    var debugStream: AsyncStream<DebugMessage>?
 
     /// This actor's own coders — yyjson's, value types that are not
     /// `Sendable`, so the router, the error handler, and the read queue
@@ -145,8 +145,8 @@ public actor Client {
     /// handler decodes on that queue and hands off however it likes; it
     /// must not block. `onClosed` fires once, from the actor, when the
     /// receive path ends — the process's termination or `terminate()` —
-    /// after the last notification was delivered. Passing nil uninstalls
-    /// both.
+    /// after the last notification was delivered and before shutdown
+    /// fails pending requests and writes. Passing nil uninstalls both.
     nonisolated public func setNotificationHandler(
         _ handler: (@Sendable (JSONRPCNotification) -> Void)?,
         onClosed: (@Sendable () -> Void)? = nil
@@ -227,7 +227,7 @@ public actor Client {
     /// Swaps the debug continuation under the receive lock, returning the
     /// old one for its finish.
     @discardableResult
-    nonisolated private func setDebugContinuation(
+    nonisolated func setDebugContinuation(
         _ continuation: AsyncStream<DebugMessage>.Continuation?
     ) -> AsyncStream<DebugMessage>.Continuation? {
         receiveLock.lock()
@@ -244,7 +244,7 @@ public actor Client {
     }
 
     /// The closed sink, taken so it fires exactly once.
-    nonisolated private func takeClosedSink() -> (@Sendable () -> Void)? {
+    nonisolated func takeClosedSink() -> (@Sendable () -> Void)? {
         receiveLock.lock()
         defer { receiveLock.unlock() }
         let sink = closedSink
@@ -1087,17 +1087,6 @@ public actor Client {
         try await writeMessageWithDebug(notification, method: method)
     }
 
-    public func terminate() async {
-        await processManager.terminate()
-
-        failAllRequests(error: ClientError.processNotRunning)
-
-        notificationContinuation.finish()
-        setDebugContinuation(nil)?.finish()
-        debugStream = nil
-        takeClosedSink()?()
-    }
-
     // MARK: - Private Methods
 
     /// THE RECEIVE PATH, on the process reader's queue (2026-09-04): every
@@ -1286,17 +1275,6 @@ public actor Client {
         try await writeMessageWithDebug(errorResponse, method: nil)
     }
 
-    private func handleTermination(exitCode: Int32) async {
-        logger.info("Agent process terminated with code: \(exitCode)")
-
-        failAllRequests(error: ClientError.processFailed(exitCode))
-
-        notificationContinuation.finish()
-        // After the last notification by construction: the process manager
-        // drained the pipes on the reader's queue before calling here.
-        takeClosedSink()?()
-    }
-
     func failRequest(id: RequestId, error: Error) async {
         expectedRequestIds.remove(id)
         earlyResponses.removeValue(forKey: id)
@@ -1304,21 +1282,6 @@ public actor Client {
         if let continuation = pendingRequests.removeValue(forKey: id) {
             continuation.resume(throwing: error)
         }
-    }
-
-    /// Every pending request fails with `error`, every deadline is cancelled,
-    /// and the early-response bookkeeping clears — teardown's one sweep.
-    private func failAllRequests(error: Error) {
-        for (_, continuation) in pendingRequests {
-            continuation.resume(throwing: error)
-        }
-        pendingRequests.removeAll()
-        for (_, deadline) in pendingTimeouts {
-            deadline.cancel()
-        }
-        pendingTimeouts.removeAll()
-        expectedRequestIds.removeAll()
-        earlyResponses.removeAll()
     }
 
     nonisolated private func extractMethod(from data: Data) -> String? {

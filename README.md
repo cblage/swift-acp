@@ -249,6 +249,8 @@ client.setNotificationHandler(handle, onClosed: {
 })
 ```
 
+On both `terminate()` and agent or pipe termination, `onClosed` fires once on the client actor after the last notification is delivered and before shutdown fails any pending request or in-flight stdin write (`ClientError.processNotRunning` on `terminate()`, `ClientError.processFailed(_:)` on process or pipe end).
+
 An agent that speaks a wire of its own runs on the same process layer as `AgentProcess`: the same launch, process group, registry, stdin, stderr, and end, with its stdout handed on as the bytes it wrote, in order, for the caller to frame. Every process's end is one policy: stdin closed behind the writes before it, then — past a `grace` for the agent's own end at that close, none by default — SIGTERM to its group and SIGKILL two seconds on; and the group takes a SIGTERM whenever the agent ends, on its own or within the grace, so a program it started never outlives it.
 
 ```swift
