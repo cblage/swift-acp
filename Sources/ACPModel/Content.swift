@@ -178,12 +178,36 @@ public enum EmbeddedResourceType: Codable, Sendable {
     case blob(EmbeddedBlobResourceContents)
 
     enum CodingKeys: String, CodingKey {
-        case type
+        case type, text, blob
     }
 
+    /// Reads both forms of resource contents: the tagged one this package writes, where `type`
+    /// is `text` or `blob` and decides, and the untagged one the ACP schema defines, where the
+    /// payload key says which it is, `text` before `blob` as the schema lists them. A null
+    /// counts as absent, as it does for an optional property.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let type = try container.decode(String.self, forKey: .type)
+
+        func present(_ key: CodingKeys) throws -> Bool {
+            try container.contains(key) && !container.decodeNil(forKey: key)
+        }
+
+        let type: String
+        if try present(.type) {
+            type = try container.decode(String.self, forKey: .type)
+        } else if try present(.text) {
+            type = "text"
+        } else if try present(.blob) {
+            type = "blob"
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.text,
+                DecodingError.Context(
+                    codingPath: container.codingPath,
+                    debugDescription: "Missing text/blob for EmbeddedResourceType"
+                )
+            )
+        }
 
         switch type {
         case "text":

@@ -408,6 +408,184 @@ final class ACPModelTests: XCTestCase {
         }
     }
 
+    // MARK: - Embedded Resource Tests
+
+    /// `json` decoded as a `T` through each coder a frame can arrive through: the package's own,
+    /// which carries the wire, and Foundation's.
+    private func decoded<T: Decodable>(
+        _ type: T.Type, _ json: String
+    ) throws -> [(coder: String, value: T)] {
+        let data = Data(json.utf8)
+        return [
+            ("ACP", try ACPJSONDecoder().decode(type, from: data)),
+            ("Foundation", try JSONDecoder().decode(type, from: data)),
+        ]
+    }
+
+    /// The coders that decode `json` as a `T` without an error.
+    private func accepting<T: Decodable>(_ type: T.Type, _ json: String) -> [String] {
+        let data = Data(json.utf8)
+        var coders: [String] = []
+        if (try? ACPJSONDecoder().decode(type, from: data)) != nil { coders.append("ACP") }
+        if (try? JSONDecoder().decode(type, from: data)) != nil { coders.append("Foundation") }
+        return coders
+    }
+
+    /// A content block that embeds `resource`, as an agent writes it.
+    private func resourceFrame(_ resource: String) -> String {
+        #"{"type":"resource","resource":\#(resource)}"#
+    }
+
+    /// Resource contents decode by their `type` where they have one, and by their payload key
+    /// where they have none, `text` before `blob`; a null counts as absent. A row is the object
+    /// and what it decodes to: kind, payload, `uri` and `mimeType`, a nil one as `-`.
+    func testEmbeddedResourceDecodesWithOrWithoutATag() throws {
+        let accepted: [(resource: String, expected: String)] = [
+            (#"{"uri":"u","mimeType":"video/mp4","blob":"AAEC"}"#, "blob AAEC u video/mp4"),
+            (#"{"uri":"u","mimeType":"text/plain","text":"hi"}"#, "text hi u text/plain"),
+            (#"{"uri":"u","text":"hi","blob":"AAEC"}"#, "text hi u -"),
+            (#"{"type":"blob","uri":"u","blob":"AAEC"}"#, "blob AAEC u -"),
+            (#"{"type":"text","uri":"u","text":"hi"}"#, "text hi u -"),
+            (#"{"uri":"u","text":null,"blob":"AAEC"}"#, "blob AAEC u -"),
+            (#"{"type":null,"uri":"u","text":"hi","blob":null}"#, "text hi u -"),
+        ]
+        for (resource, expected) in accepted {
+            for (coder, block) in try decoded(ContentBlock.self, resourceFrame(resource)) {
+                guard case .resource(let content) = block else {
+                    XCTFail("\(coder): \(resource): not a resource block")
+                    continue
+                }
+                let embedded = content.resource
+                let kind: String
+                switch embedded {
+                case .text(let contents): kind = "text \(contents.text)"
+                case .blob(let contents): kind = "blob \(contents.blob)"
+                }
+                let found = "\(kind) \(embedded.uri ?? "-") \(embedded.mimeType ?? "-")"
+                XCTAssertEqual(found, expected, "\(coder): \(resource)")
+            }
+        }
+    }
+
+    /// The tag this package writes stays on the wire: each kind is written with its `type`, and
+    /// its payload under the key of the same name.
+    func testEmbeddedResourceIsWrittenWithItsTag() throws {
+        let written: [(resource: EmbeddedResourceType, type: String, payload: String)] = [
+            (.text(EmbeddedTextResourceContents(text: "hi", uri: "u")), "text", "hi"),
+            (.blob(EmbeddedBlobResourceContents(blob: "AAEC", uri: "u")), "blob", "AAEC"),
+        ]
+        for (resource, type, payload) in written {
+            let block = ContentBlock.resource(ResourceContent(resource: resource))
+            let json = try JSONSerialization.jsonObject(with: ACPJSONEncoder().encode(block))
+            let nested = try XCTUnwrap((json as? [String: Any])?["resource"] as? [String: Any])
+            XCTAssertEqual(nested["type"] as? String, type)
+            XCTAssertEqual(nested[type] as? String, payload)
+            XCTAssertEqual(nested["uri"] as? String, "u")
+        }
+    }
+
+    /// A `type` that is present decides, whatever else the object holds, so an unknown one, one
+    /// without its payload key, and one over the other kind's payload are refused; with none, a
+    /// payload key and a `uri` are both required.
+    func testEmbeddedResourceRefusesAnUnknownTagAndMissingKeys() {
+        let refused: [(why: String, resource: String)] = [
+            ("an unknown tag over a blob", #"{"type":"video","uri":"u","blob":"AAEC"}"#),
+            ("a blob tag with no blob", #"{"type":"blob","uri":"u"}"#),
+            ("a text tag with no text", #"{"type":"text","uri":"u"}"#),
+            ("a text tag over a blob", #"{"type":"text","uri":"u","blob":"AAEC"}"#),
+            ("a blob tag over a text", #"{"type":"blob","uri":"u","text":"hi"}"#),
+            ("no tag and no payload", #"{"uri":"u","mimeType":"video/mp4"}"#),
+            ("no tag and a null payload", #"{"uri":"u","text":null,"blob":null}"#),
+            ("no tag and a text with no uri", #"{"text":"hi"}"#),
+            ("no tag and a blob with no uri", #"{"blob":"AAEC"}"#),
+        ]
+        for (why, resource) in refused {
+            XCTAssertEqual(accepting(ContentBlock.self, resourceFrame(resource)), [], why)
+        }
+    }
+
+    // MARK: - Tool Call Supplied Content Tests
+
+    /// The `uri` of the resource a tool call's content block embeds, nil for any other content.
+    private func embeddedURI(_ content: ToolCallContent?) -> String? {
+        if case .content(.resource(let block))? = content { return block.resource.uri }
+        return nil
+    }
+
+    /// Whether the written form of `value` has a `content` key.
+    private func writesContent<T: Encodable>(_ value: T) throws -> Bool {
+        let json = try JSONSerialization.jsonObject(with: ACPJSONEncoder().encode(value))
+        return (json as? [String: Any])?["content"] != nil
+    }
+
+    /// A full `tool_call` keeps a `content` it leaves out, or sends null, apart from one it sends
+    /// empty: `suppliedContent` is nil for the first, `[]` for the second, and `content` is `[]`
+    /// for both. An untagged video in the content decodes, in a `tool_call_update` too, and a
+    /// decoded call is written with a `content` exactly when it supplies one.
+    func testToolCallSuppliedContentKeepsOmittedEmptyAndPopulatedApart() throws {
+        let video =
+            #"{"type":"content","content":{"type":"resource","resource":"#
+            + #"{"uri":"file:///a.mp4","mimeType":"video/mp4","blob":"AAEC"}}}"#
+        let frames: [(why: String, content: String, supplied: Int?, uri: String?)] = [
+            ("no content", "", nil, nil),
+            ("a null content", #","content":null"#, nil, nil),
+            ("an empty content", #","content":[]"#, 0, nil),
+            ("an untagged video", #","content":[\#(video)]"#, 1, "file:///a.mp4"),
+        ]
+        for (why, content, supplied, uri) in frames {
+            let frame = #"{"sessionUpdate":"tool_call","toolCallId":"t"\#(content)}"#
+            for (coder, update) in try decoded(SessionUpdate.self, frame) {
+                guard case .toolCall(let call) = update else {
+                    XCTFail("\(coder): \(why): not a tool call")
+                    continue
+                }
+                XCTAssertEqual(call.suppliedContent?.count, supplied, "\(coder): \(why)")
+                XCTAssertEqual(call.content.count, supplied ?? 0, "\(coder): \(why)")
+                XCTAssertEqual(embeddedURI(call.suppliedContent?.first), uri, "\(coder): \(why)")
+                XCTAssertEqual(try writesContent(update), supplied != nil, "\(coder): \(why)")
+            }
+        }
+        let partial =
+            #"{"sessionUpdate":"tool_call_update","toolCallId":"t","content":[\#(video)]}"#
+        for (coder, update) in try decoded(SessionUpdate.self, partial) {
+            guard case .toolCallUpdate(let details) = update else {
+                XCTFail("\(coder): not a tool call update")
+                continue
+            }
+            XCTAssertEqual(embeddedURI(details.content?.first), "file:///a.mp4", coder)
+        }
+    }
+
+    /// Construction says which of the three a call is: the `content:` argument supplies, `[]` as
+    /// its default too, and `suppliedContent: nil` supplies nothing. A copy that passes
+    /// `suppliedContent` on keeps the case, and `content` is written exactly when supplied: the
+    /// default call is written with `"content":[]`.
+    func testToolCallConstructionAndCopyKeepSuppliedContent() throws {
+        let text = ToolCallContent.content(.text(TextContent(text: "hi")))
+        let calls: [(why: String, call: ToolCallUpdate, supplied: Int?)] = [
+            ("the default content", ToolCallUpdate(toolCallId: "t"), 0),
+            ("a content array", ToolCallUpdate(toolCallId: "t", content: [text]), 1),
+            ("nothing supplied", ToolCallUpdate(toolCallId: "t", suppliedContent: nil), nil),
+            ("an empty array supplied", ToolCallUpdate(toolCallId: "t", suppliedContent: []), 0),
+        ]
+        for (why, call, supplied) in calls {
+            let copy = ToolCallUpdate(
+                toolCallId: call.toolCallId, status: call.status, title: call.title,
+                kind: call.kind, suppliedContent: call.suppliedContent, locations: call.locations,
+                rawInput: call.rawInput, rawOutput: call.rawOutput, _meta: call._meta)
+            for value in [call, copy] {
+                XCTAssertEqual(value.suppliedContent?.count, supplied, why)
+                XCTAssertEqual(value.content.count, supplied ?? 0, why)
+                XCTAssertEqual(try writesContent(value), supplied != nil, why)
+            }
+        }
+        let written = try ACPJSONEncoder().encode(
+            ToolCallUpdate(toolCallId: "t", status: .completed, title: "T", kind: .read))
+        XCTAssertEqual(
+            String(decoding: written, as: UTF8.self),
+            #"{"toolCallId":"t","title":"T","kind":"read","status":"completed","content":[]}"#)
+    }
+
     // MARK: - Tool Tests
 
     func testToolKindRawValues() {

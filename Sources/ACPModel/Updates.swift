@@ -434,11 +434,16 @@ public struct ToolCallUpdate: Codable, Sendable {
     public let title: String?
     public let kind: ToolKind?
     public let status: ToolStatus?
-    public let content: [ToolCallContent]
+    /// The `content` array as the call supplies it: nil when the frame has no `content` or a
+    /// null one, `[]` when it sends the array empty, the array otherwise.
+    public let suppliedContent: [ToolCallContent]?
     public let locations: [ToolLocation]?
     public let rawInput: AnyCodable?
     public let rawOutput: AnyCodable?
     public let _meta: [String: AnyCodable]?
+
+    /// The supplied content, `[]` when the call supplies none.
+    public var content: [ToolCallContent] { suppliedContent ?? [] }
 
     enum CodingKeys: String, CodingKey {
         case toolCallId
@@ -453,7 +458,7 @@ public struct ToolCallUpdate: Codable, Sendable {
         toolCallId = try container.decode(String.self, forKey: .toolCallId)
         title = try container.decodeIfPresent(String.self, forKey: .title)
         status = try container.decodeIfPresent(ToolStatus.self, forKey: .status)
-        content = try container.decodeIfPresent([ToolCallContent].self, forKey: .content) ?? []
+        suppliedContent = try container.decodeIfPresent([ToolCallContent].self, forKey: .content)
         locations = try container.decodeIfPresent([ToolLocation].self, forKey: .locations)
         rawInput = try container.decodeIfPresent(AnyCodable.self, forKey: .rawInput)
         rawOutput = try container.decodeIfPresent(AnyCodable.self, forKey: .rawOutput)
@@ -466,6 +471,22 @@ public struct ToolCallUpdate: Codable, Sendable {
         }
     }
 
+    /// Writes `content` only when `suppliedContent` is not nil. Every other field is written
+    /// when present, in declaration order.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(toolCallId, forKey: .toolCallId)
+        try container.encodeIfPresent(title, forKey: .title)
+        try container.encodeIfPresent(kind, forKey: .kind)
+        try container.encodeIfPresent(status, forKey: .status)
+        try container.encodeIfPresent(suppliedContent, forKey: .content)
+        try container.encodeIfPresent(locations, forKey: .locations)
+        try container.encodeIfPresent(rawInput, forKey: .rawInput)
+        try container.encodeIfPresent(rawOutput, forKey: .rawOutput)
+        try container.encodeIfPresent(_meta, forKey: ._meta)
+    }
+
+    /// A call that supplies `content`: the default `[]` is an array sent empty, not a missing one.
     public init(
         toolCallId: String,
         status: ToolStatus? = nil,
@@ -477,11 +498,37 @@ public struct ToolCallUpdate: Codable, Sendable {
         rawOutput: AnyCodable? = nil,
         _meta: [String: AnyCodable]? = nil
     ) {
+        self.init(
+            toolCallId: toolCallId,
+            status: status,
+            title: title,
+            kind: kind,
+            suppliedContent: content,
+            locations: locations,
+            rawInput: rawInput,
+            rawOutput: rawOutput,
+            _meta: _meta
+        )
+    }
+
+    /// A call whose `suppliedContent` is the given one: nil sends no `content`, `[]` sends it
+    /// empty. A copy of a call passes the original's `suppliedContent` to keep which of the two.
+    public init(
+        toolCallId: String,
+        status: ToolStatus? = nil,
+        title: String? = nil,
+        kind: ToolKind? = nil,
+        suppliedContent: [ToolCallContent]?,
+        locations: [ToolLocation]? = nil,
+        rawInput: AnyCodable? = nil,
+        rawOutput: AnyCodable? = nil,
+        _meta: [String: AnyCodable]? = nil
+    ) {
         self.toolCallId = toolCallId
         self.status = status
         self.title = title
         self.kind = kind
-        self.content = content
+        self.suppliedContent = suppliedContent
         self.locations = locations
         self.rawInput = rawInput
         self.rawOutput = rawOutput
